@@ -34,6 +34,8 @@ DEFAULT_CONFIG = {
     "use_artwork": True,      # album art from the public iTunes Search API
 }
 
+HEARTBEAT_SECONDS = 15  # Discord allows ~5 activity updates per 20 s; this stays well under
+
 log = logging.getLogger(APP_NAME)
 
 
@@ -138,6 +140,7 @@ class DiscordPresence:
         self.rpc = None
         self.shown_key = None  # what is currently published
         self.shown_start = None
+        self.shown_at = 0.0  # last successful send, for the heartbeat
 
     def _connect(self) -> bool:
         if self.rpc is not None:
@@ -165,8 +168,10 @@ class DiscordPresence:
     def show(self, track: dict, art_url):
         start = time.time() - track["position"]
         key = (track["title"], track["artist"], track["album"])
-        # Re-publish only on track change or a real seek (> 5 s drift).
-        if key == self.shown_key and self.shown_start is not None and abs(start - self.shown_start) < 5:
+        # Re-publish on track change, a real seek (> 5 s drift), or a heartbeat every 15 s.
+        # The heartbeat matters: if Discord restarted, the pipe is dead and only a write detects it.
+        fresh = time.time() - self.shown_at < HEARTBEAT_SECONDS
+        if key == self.shown_key and self.shown_start is not None and abs(start - self.shown_start) < 5 and fresh:
             return
         if not self._connect():
             return
@@ -186,7 +191,7 @@ class DiscordPresence:
             }
         try:
             self._set_activity(activity)
-            self.shown_key, self.shown_start = key, start
+            self.shown_key, self.shown_start, self.shown_at = key, start, time.time()
         except Exception:
             log.warning("presence update failed, will reconnect", exc_info=True)
             self.close()
@@ -198,9 +203,10 @@ class DiscordPresence:
             if self.rpc:
                 self.rpc.clear()
         except Exception:
-            pass
+            self.rpc = None  # pipe is dead; the next track will reconnect
         self.shown_key = None
         self.shown_start = None
+        self.shown_at = 0.0
 
     def close(self):
         self.clear()
