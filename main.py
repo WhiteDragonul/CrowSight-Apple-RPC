@@ -286,6 +286,11 @@ async def worker(stop: threading.Event, cfg: dict):
 
 
 def make_icon_image() -> Image.Image:
+    # Bundled logo (PyInstaller unpacks data files into _MEIPASS); fall back to a drawn dot.
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+    logo = base / "assets" / "icon.png"
+    if logo.exists():
+        return Image.open(logo).convert("RGBA").resize((64, 64), Image.LANCZOS)
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.ellipse((4, 4, 60, 60), fill=(250, 45, 72, 255))
