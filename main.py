@@ -49,10 +49,16 @@ def load_config() -> dict:
     return {**DEFAULT_CONFIG, **data}
 
 
+_mutex_handle = None  # keep alive for the process lifetime
+
+
 def single_instance() -> bool:
     """Named mutex so only one copy runs. Returns False if already running."""
-    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, f"Global\\{APP_NAME}")
-    return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    global _mutex_handle
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _mutex_handle = kernel32.CreateMutexW(None, False, f"Global\\{APP_NAME}")
+    # Read the error code right after the call; a stale value from earlier calls caused false positives.
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
 
 
 def _secs(value) -> float:
@@ -87,29 +93,38 @@ async def read_apple_music(manager):
     return None
 
 
-_art_cache: dict = {}
+def clean_artist(raw: str) -> str:
+    """SMTC sometimes returns 'Artist — ALBUM - Single'; keep only the artist part."""
+    return raw.split(" — ")[0].split(" - ")[0].strip()
 
 
-def artwork_for(artist: str, album: str, title: str):
-    if not artist and not album:
-        return None
-    key = (artist, album or title)
-    if key in _art_cache:
-        return _art_cache[key]
-    url = None
+_meta_cache: dict = {}
+
+
+def lookup_track(artist: str, title: str) -> dict:
+    """Clean artist, album name and artwork from the public iTunes Search API (cached per track)."""
+    key = (artist, title)
+    if key in _meta_cache:
+        return _meta_cache[key]
+    meta = {"artist": None, "album": None, "artwork": None}
     try:
         r = requests.get(
             "https://itunes.apple.com/search",
-            params={"term": f"{artist} {album or title}", "entity": "album", "limit": 1},
+            params={"term": f"{artist} {title}", "entity": "song", "limit": 1},
             timeout=5,
         )
         results = r.json().get("results") or []
         if results:
-            url = results[0].get("artworkUrl100", "").replace("100x100bb", "512x512bb") or None
+            hit = results[0]
+            meta = {
+                "artist": hit.get("artistName"),
+                "album": hit.get("collectionName"),
+                "artwork": (hit.get("artworkUrl100") or "").replace("100x100bb", "512x512bb") or None,
+            }
     except Exception:
-        log.warning("artwork lookup failed", exc_info=True)
-    _art_cache[key] = url
-    return url
+        log.warning("track lookup failed", exc_info=True)
+    _meta_cache[key] = meta
+    return meta
 
 
 def _pad(text: str) -> str:
@@ -133,7 +148,19 @@ class DiscordPresence:
             return True
         except Exception:
             self.rpc = None  # Discord not running yet; retry next poll
+            log.warning("Discord connect failed", exc_info=True)
             return False
+
+    def _set_activity(self, activity: dict):
+        # pypresence's update() can't send the "type" field, so send SET_ACTIVITY directly.
+        self.rpc.send_data(1, {
+            "cmd": "SET_ACTIVITY",
+            "args": {"pid": os.getpid(), "activity": activity},
+            "nonce": str(time.time()),
+        })
+        response = self.rpc.loop.run_until_complete(self.rpc.read_output())
+        if response.get("evt") == "ERROR":
+            raise RuntimeError(f"Discord rejected activity: {response}")
 
     def show(self, track: dict, art_url):
         start = time.time() - track["position"]
@@ -143,18 +170,22 @@ class DiscordPresence:
             return
         if not self._connect():
             return
-        kwargs = {
+        timestamps = {"start": int(start)}
+        if track["duration"] > 0:
+            timestamps["end"] = int(start + track["duration"])
+        activity = {
+            "type": 2,  # LISTENING -> "Listening to <app name>"
             "details": _pad(track["title"]),
             "state": _pad(f"by {track['artist']}" if track["artist"] else "Apple Music"),
-            "start": int(start),
+            "timestamps": timestamps,
         }
-        if track["duration"] > 0:
-            kwargs["end"] = int(start + track["duration"])
         if art_url:
-            kwargs["large_image"] = art_url
-            kwargs["large_text"] = _pad(track["album"] or track["title"])
+            activity["assets"] = {
+                "large_image": art_url,
+                "large_text": _pad(track["album"] or track["title"]),
+            }
         try:
-            self.rpc.update(**kwargs)
+            self._set_activity(activity)
             self.shown_key, self.shown_start = key, start
         except Exception:
             log.warning("presence update failed, will reconnect", exc_info=True)
@@ -192,15 +223,21 @@ async def worker(stop: threading.Event, cfg: dict):
             try:
                 track = await read_apple_music(manager)
                 if track and track["playing"] and track["title"]:
-                    art = artwork_for(track["artist"], track["album"], track["title"]) if cfg["use_artwork"] else None
-                    presence.show(track, art)
+                    artist = clean_artist(track["artist"])
+                    meta = lookup_track(artist, track["title"])
+                    track["artist"] = meta["artist"] or artist
+                    track["album"] = track["album"] or meta["album"] or ""
+                    art = meta["artwork"] if cfg["use_artwork"] else None
+                    # pypresence runs its own event loop internally, so call it from a thread,
+                    # not from inside this running asyncio loop (that silently broke the connection).
+                    await asyncio.to_thread(presence.show, track, art)
                 else:
-                    presence.clear()
+                    await asyncio.to_thread(presence.clear)
             except Exception:
                 log.exception("poll failed")
             await asyncio.sleep(cfg["poll_seconds"])
     finally:
-        presence.close()
+        await asyncio.to_thread(presence.close)
 
 
 def make_icon_image() -> Image.Image:
