@@ -32,7 +32,10 @@ DEFAULT_CONFIG = {
     "client_id": "",          # Discord application ID (see README)
     "poll_seconds": 3,
     "use_artwork": True,      # album art from the public iTunes Search API
+    "start_with_windows": True,  # toggled from the tray menu
 }
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 HEARTBEAT_SECONDS = 15  # Discord allows ~5 activity updates per 20 s; this stays well under
 
@@ -52,6 +55,42 @@ def load_config() -> dict:
 
 
 _mutex_handle = None  # keep alive for the process lifetime
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def _launch_command() -> str:
+    """Command Windows runs at login: the exe when frozen, otherwise pythonw on this script."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    return f'"{pythonw}" "{Path(__file__).resolve()}"'
+
+
+def set_autostart(enabled: bool) -> None:
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, _launch_command())
+        else:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
+
+
+def is_autostart_enabled() -> bool:
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, APP_NAME)
+            return True
+    except FileNotFoundError:
+        return False
 
 
 def single_instance() -> bool:
@@ -263,6 +302,10 @@ def main():
     if not single_instance():
         return
     cfg = load_config()
+    try:
+        set_autostart(cfg["start_with_windows"])
+    except Exception:
+        log.warning("could not update Windows startup entry", exc_info=True)
     stop = threading.Event()
 
     def thread_main():
@@ -277,6 +320,12 @@ def main():
     def open_config(icon, item):
         os.startfile(CONFIG_PATH)
 
+    def toggle_autostart(icon, item):
+        enabled = not is_autostart_enabled()
+        set_autostart(enabled)
+        cfg["start_with_windows"] = enabled
+        save_config(cfg)
+
     def quit_app(icon, item):
         stop.set()
         icon.stop()
@@ -286,6 +335,11 @@ def main():
         make_icon_image(),
         APP_NAME,
         menu=pystray.Menu(
+            pystray.MenuItem(
+                "Start with Windows",
+                toggle_autostart,
+                checked=lambda item: is_autostart_enabled(),
+            ),
             pystray.MenuItem("Open config", open_config),
             pystray.MenuItem("Quit", quit_app),
         ),
