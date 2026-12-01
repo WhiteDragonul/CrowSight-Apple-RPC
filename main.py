@@ -42,7 +42,7 @@ def load_config() -> dict:
     if not CONFIG_PATH.exists():
         CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
     try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))  # tolerates BOM from PowerShell
     except Exception:
         log.exception("config.json is invalid, using defaults")
         data = {}
